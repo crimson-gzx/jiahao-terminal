@@ -1,0 +1,54 @@
+name: Verify and build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x64
+            suffix: .exe
+          - os: macos-15
+            target: macos-arm64
+            suffix: ''
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Test source and launcher
+        shell: bash
+        run: |
+          set -eu
+          python -B test_sysmon.py
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python -c "import subprocess; assert b'Jiahao Terminal' in subprocess.check_output(['cmd.exe','/d','/c','sysmon_win.bat','--version'])"
+          else
+            test "$(uname -m)" = arm64
+            ./Jiahao.command --version
+          fi
+      - name: Build and smoke-test the console executable
+        shell: bash
+        run: |
+          set -eu
+          python -m pip install --disable-pip-version-check pyinstaller==6.22.3
+          python -m PyInstaller --console --onefile --noupx --name Jiahao sysmon
+          "./dist/Jiahao${{ matrix.suffix }}" --version | grep 'Jiahao Terminal'
+          "./dist/Jiahao${{ matrix.suffix }}" --help
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ matrix.target }}
+          path: dist/Jiahao${{ matrix.suffix }}
+          if-no-files-found: error
+          retention-days: 3

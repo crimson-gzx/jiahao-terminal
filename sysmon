@@ -1,0 +1,1795 @@
+#!/usr/bin/env python3
+"""
+sysmon — Cross-Platform Holographic System Telemetry & Ghost-Typer Console
+Supports macOS (Apple Silicon / Intel) and Windows 10/11 (Windows Terminal / VT100)
+Zero third-party dependencies. 50 simulated command sequences. No typed command is executed.
+Exit: Ctrl+C or double-Esc quickly.
+"""
+
+import argparse
+import codecs
+import ctypes
+import datetime
+import ipaddress
+import math
+import os
+import platform
+import random
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+from collections import deque
+from functools import lru_cache
+
+IS_WIN = sys.platform == "win32"
+
+if IS_WIN:
+    import msvcrt
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetTickCount64.restype = ctypes.c_uint64
+    kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
+    kernel32.GetStdHandle.restype = wintypes.HANDLE
+    kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+else:
+    import select
+    import termios
+    import tty
+
+
+# ---------------------------------------------------------------------------
+# Cross-Platform ANSI 256-Color Terminal Controller (Zero Dependencies)
+# ---------------------------------------------------------------------------
+def fg256(code):
+    return f"\x1b[38;5;{code}m"
+
+
+def fg256_bold(code):
+    return f"\x1b[1;38;5;{code}m"
+
+
+RESET = "\x1b[0m"
+
+C = {
+    "green":      fg256(48),
+    "green_b":    fg256_bold(48),
+    "green_dim":  fg256(29),
+    "cyan":       fg256(51),
+    "cyan_b":     fg256_bold(51),
+    "sky":        fg256(45),
+    "sky_b":      fg256_bold(45),
+    "white":      fg256(255),
+    "white_b":    fg256_bold(255),
+    "silver":     fg256(248),
+    "muted":      fg256(240),
+    "amber":      fg256(214),
+    "amber_b":    fg256_bold(214),
+    "magenta":    fg256(171),
+    "violet":     fg256(135),
+    "red":        fg256(203),
+    "shimmer1":   fg256_bold(195),
+    "shimmer2":   fg256_bold(231),
+    # Apple vertical gradient stops
+    "g0":  fg256_bold(85),
+    "g1":  fg256_bold(51),
+    "g2":  fg256_bold(50),
+    "g3":  fg256_bold(49),
+    "g4":  fg256_bold(48),
+    "g5":  fg256_bold(45),
+    "g6":  fg256_bold(39),
+    "g7":  fg256_bold(33),
+    "g8":  fg256_bold(69),
+    "g9":  fg256_bold(99),
+    "g10": fg256_bold(135),
+    "g11": fg256_bold(171),
+    # Windows 11 3D perspective wing glass stops
+    "w_tl":  fg256_bold(51),   # electric cyan-azure
+    "w_tl2": fg256_bold(45),
+    "w_tr":  fg256_bold(85),   # aurora mint-cyan
+    "w_tr2": fg256_bold(50),
+    "w_bl":  fg256_bold(33),   # deep cobalt blue
+    "w_bl2": fg256_bold(27),
+    "w_br":  fg256_bold(69),   # cyber periwinkle
+    "w_br2": fg256_bold(135),  # neon violet tail
+    "hud_b": fg256(30),        # sleek dark teal card border
+    "hud_a": fg256_bold(51),   # bright HUD corner accent
+}
+
+
+@lru_cache(maxsize=1024)
+def cell_width(ch):
+    if unicodedata.category(ch) in ("Mn", "Me", "Cf", "Cc", "Cs"):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def width(text):
+    return len(text) if text.isascii() and text.isprintable() else sum(map(cell_width, text))
+
+
+def clip(text, limit):
+    """Never emit terminal controls or half a wide character."""
+    if text.isascii() and text.isprintable():
+        return text[:max(0, limit)]
+    result = []
+    for ch in text:
+        n = cell_width(ch)
+        if n > limit:
+            break
+        if n:
+            result.append(ch)
+            limit -= n
+    return "".join(result)
+
+
+class Canvas:
+    """Fast double-buffered 2D character+style grid rendered in a single ANSI write."""
+
+    def __init__(self, h, w):
+        self.h = max(1, h)
+        self.w = max(1, w)
+        self.chars = [[" "] * self.w for _ in range(self.h)]
+        self.styles = [[""] * self.w for _ in range(self.h)]
+
+    def put(self, y, x, text, style=""):
+        if y < 0 or y >= self.h or x >= self.w:
+            return
+        if x < 0:
+            text = text[-x:]
+            x = 0
+        row_c = self.chars[y]
+        row_s = self.styles[y]
+        if len(text) == 1 and cell_width(text) == 1:
+            row_c[x], row_s[x] = text, style
+            return
+        for ch in text:
+            n = cell_width(ch)
+            if x + n > self.w:
+                break
+            if n:
+                row_c[x], row_s[x] = ch, style
+                if n == 2:
+                    row_c[x+1], row_s[x+1] = "", style
+                x += n
+
+    def copy_rows(self, source, count):
+        for r in range(count):
+            self.chars[r][:] = source.chars[r]
+            self.styles[r][:] = source.styles[r]
+
+    def render_ansi(self, previous=None):
+        if previous and (self.w, self.h) != (previous.w, previous.h):
+            previous = None
+        out = [] if previous else ["\x1b[2J"]
+        for r, (chars, styles) in enumerate(zip(self.chars, self.styles)):
+            if previous and chars == previous.chars[r] and styles == previous.styles[r]:
+                continue
+            left, right = 0, self.w
+            if previous:
+                old, colors = previous.chars[r], previous.styles[r]
+                while left < right and chars[left] == old[left] and styles[left] == colors[left]:
+                    left += 1
+                while right > left and chars[right-1] == old[right-1] and styles[right-1] == colors[right-1]:
+                    right -= 1
+                # Include both cells when replacing a double-width glyph.
+                if left and (not chars[left] or not old[left]):
+                    left -= 1
+                if right < self.w and (not chars[right] or not old[right]):
+                    right += 1
+            out.append(f"\x1b[{r+1};{left+1}H")
+            last = ""
+            for ch, st in zip(chars[left:right], styles[left:right]):
+                if st != last:
+                    if last:
+                        out.append(RESET)
+                    if st:
+                        out.append(st)
+                    last = st
+                out.append(ch)
+            if last:
+                out.append(RESET)
+        return "".join(out)
+
+
+class KeyDecoder:
+    """Keep split UTF-8 and CSI/SS3 sequences across reads."""
+    def __init__(self):
+        self.utf8 = codecs.getincrementaldecoder("utf-8")("ignore")
+        self.escape = ""
+        self.started = 0
+
+    def feed(self, data, now):
+        events = []
+        if self.escape and now - self.started >= 0.09:
+            if self.escape == "\x1b":
+                events.append(("ESC",))
+            self.escape = ""
+        for ch in self.utf8.decode(data):
+            if self.escape == "\x1b":
+                if ch == "\x1b":
+                    self.escape = ""
+                    events.extend([("ESC",), ("ESC",)])
+                    continue
+                if ch in "[O":
+                    self.escape += ch
+                    continue
+                events.append(("ESC",))
+                self.escape = ""
+            elif self.escape:
+                if "@" <= ch <= "~":
+                    self.escape = ""
+                    continue
+                if " " <= ch <= "?":
+                    continue
+                self.escape = ""
+            if ch == "\x1b":
+                self.escape, self.started = ch, now
+            elif ch == "\x03":
+                events.append(("CTRL_C",))
+            elif ch in "\r\n":
+                events.append(("ENTER",))
+            elif ch in "\b\x7f":
+                events.append(("BS",))
+            elif ch.isprintable():
+                events.append(("CHAR", ch))
+        return events
+
+
+class TerminalSession:
+    """Context manager enabling raw input, UTF-8, VT100, and alternate screen."""
+
+    def __init__(self):
+        self.old_termios = None
+        self.win_orig_out_mode = None
+        self.keys = KeyDecoder()
+        self.win_extended = False
+
+    def __enter__(self):
+        if IS_WIN:
+            self.handle = kernel32.GetStdHandle(-11)
+            mode = wintypes.DWORD()
+            if not kernel32.GetConsoleMode(self.handle, ctypes.byref(mode)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if not kernel32.SetConsoleMode(self.handle, mode.value | 0x0005):
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.win_orig_out_mode = mode.value
+        else:
+            fd = sys.stdin.fileno()
+            self.old_termios = termios.tcgetattr(fd)
+            tty.setcbreak(fd)
+        try:
+            sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?7l")
+            sys.stdout.flush()
+        except BaseException:
+            self.__exit__(*sys.exc_info())
+            raise
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            sys.stdout.write(RESET + "\x1b[?7h\x1b[?25h\x1b[?1049l")
+            sys.stdout.flush()
+        finally:
+            if self.win_orig_out_mode is not None:
+                kernel32.SetConsoleMode(self.handle, self.win_orig_out_mode)
+            if self.old_termios is not None:
+                termios.tcsetattr(sys.stdin.fileno(), termios.TCSAFLUSH, self.old_termios)
+
+    def poll_keys(self):
+        if not IS_WIN:
+            fd = sys.stdin.fileno()
+            data = b""
+            if select.select([fd], [], [], 0)[0]:
+                data = os.read(fd, 4096)
+                if not data:
+                    return [("CTRL_C",)]
+            return self.keys.feed(data, time.monotonic())
+
+        events = []
+        for _ in range(4096):
+            if not msvcrt.kbhit():
+                break
+            ch = msvcrt.getwch()
+            if self.win_extended:
+                self.win_extended = False
+            elif ch in ("\x00", "\xe0"):
+                self.win_extended = True
+            elif ch == "\x03":
+                events.append(("CTRL_C",))
+            elif ch == "\x1b":
+                events.append(("ESC",))
+            elif ch in ("\r", "\n"):
+                events.append(("ENTER",))
+            elif ch in ("\x08", "\x7f"):
+                events.append(("BS",))
+            elif ch.isprintable():
+                events.append(("CHAR", ch))
+        return events
+
+
+# ---------------------------------------------------------------------------
+# Holographic Icons (macOS Apple & Windows 11 4-Pane Glass)
+# ---------------------------------------------------------------------------
+APPLE_MASK = [
+    "                 +LL+         ",
+    "                LLLL+         ",
+    "               LLLL+          ",
+    "               +LL            ",
+    "      +#####+     +#####+     ",
+    "   +##########+++##########+  ",
+    "  ########################### ",
+    " +#######################+    ",
+    " #######################+     ",
+    " #######################      ",
+    " #######################+     ",
+    " +#######################+    ",
+    "  ###########################+",
+    "   +########################+ ",
+    "    +#########+++#########+   ",
+    "      +#####+     +#####+     ",
+]
+
+APPLE_GRAD = [
+    "g0", "g0", "g0", "g0",
+    "g1", "g2", "g3", "g4",
+    "g5", "g6", "g7", "g8",
+    "g9", "g10", "g11", "g11",
+]
+
+# Crisp 30x14 Windows 11 holographic glass logo (4 balanced quadrants + subtle bevel edges)
+WIN_MASK = [
+    "                              ",
+    "  +aaaaaaaaaaa+ +bbbbbbbbbbb+ ",
+    "  aaaaaaaaaaaaa bbbbbbbbbbbbb ",
+    "  aaaaaaaaaaaaa bbbbbbbbbbbbb ",
+    "  aaaaaaaaaaaaa bbbbbbbbbbbbb ",
+    "  aaaaaaaaaaaaa bbbbbbbbbbbbb ",
+    "  aaaaaaaaaaaaa bbbbbbbbbbbbb ",
+    "  +aaaaaaaaaaa+ +bbbbbbbbbbb+ ",
+    "                              ",
+    "  +ccccccccccc+ +ddddddddddd+ ",
+    "  ccccccccccccc ddddddddddddd ",
+    "  ccccccccccccc ddddddddddddd ",
+    "  ccccccccccccc ddddddddddddd ",
+    "  ccccccccccccc ddddddddddddd ",
+    "  ccccccccccccc ddddddddddddd ",
+    "  +ccccccccccc+ +ddddddddddd+ ",
+]
+
+
+def _draw_hud_corners(cv, y0, x0, h, w):
+    """Draw sleek cyan tactical reticle corners around the OS emblem."""
+    cv.put(y0, x0, "▛", C["hud_a"])
+    cv.put(y0, x0 + w - 1, "▜", C["hud_a"])
+    cv.put(y0 + h - 1, x0, "▙", C["hud_a"])
+    cv.put(y0 + h - 1, x0 + w - 1, "▟", C["hud_a"])
+
+
+def render_apple_logo(cv, top_y, left_x, tick, badge_text):
+    _draw_hud_corners(cv, top_y, left_x - 1, len(APPLE_MASK), 32)
+    sweep = (tick % 92) - 22
+    for r, row in enumerate(APPLE_MASK):
+        base = C[APPLE_GRAD[r]]
+        for c, ch in enumerate(row):
+            if ch == " ":
+                continue
+            diag = c * 0.65 + r * 1.15
+            dist = abs(diag - sweep)
+            if ch == "L":
+                glyph = "█" if dist > 2.2 else "▓"
+                st = C["shimmer2"] if dist < 1.2 else (C["shimmer1"] if dist < 2.4 else C["g0"])
+            elif ch == "#":
+                if dist < 1.15:
+                    glyph, st = "█", C["shimmer2"]
+                elif dist < 2.5:
+                    glyph, st = "▓", C["shimmer1"]
+                else:
+                    glyph, st = "█", base
+            else:
+                glyph = "▓" if dist < 2.0 else "▒"
+                st = C["shimmer1"] if dist < 2.0 else base
+            cv.put(top_y + r, left_x + c, glyph, st)
+
+    badge = f"◈ {badge_text}"
+    badge = clip(badge, 30)
+    bx = left_x + max(0, (30 - width(badge)) // 2)
+    cv.put(top_y + len(APPLE_MASK), bx, badge, C["cyan_b"])
+
+
+def _win_wing_subpixel(px, py):
+    """
+    True 3D perspective Windows flagship emblem sampled on a 28x28 sub-pixel grid.
+    Returns quadrant id ('tl','tr','bl','br') or None.
+    Left panes taper inward; right panes flare dynamically outward with a crisp cross gap.
+    """
+    # Active X span: 1..26, central vertical divider gap at x=12,13
+    if px < 1 or px > 26 or px in (12, 13):
+        return None
+    # Perspective top & bottom slopes (right side taller than left side)
+    t = (px - 1) / 25.0  # 0.0 on left -> 1.0 on right
+    top_y = 4.2 - 3.4 * t       # 4.2 on left -> 0.8 on right
+    bot_y = 23.8 + 3.4 * t      # 23.8 on left -> 27.2 on right
+    mid_y = 14.0                # crisp horizontal horizon gap at py in (13, 14)
+    if py < top_y or py > bot_y or py in (13, 14):
+        return None
+    if py < mid_y:
+        return "tl" if px < 12 else "tr"
+    return "bl" if px < 12 else "br"
+
+
+def render_win_logo(cv, top_y, left_x, tick, badge_text):
+    """High-res 2x vertical sub-pixel (▀ ▄ █) 3D perspective holographic Windows emblem."""
+    _draw_hud_corners(cv, top_y, left_x - 1, 16, 32)
+    sweep = (tick % 92) - 22
+    quad_colors = {
+        "tl": ("w_tl", "w_tl2"),
+        "tr": ("w_tr", "w_tr2"),
+        "bl": ("w_bl", "w_bl2"),
+        "br": ("w_br", "w_br2"),
+    }
+    ox = left_x + 1
+    for r in range(14):
+        py_top = r * 2
+        py_bot = r * 2 + 1
+        for c in range(28):
+            qt = _win_wing_subpixel(c, py_top)
+            qb = _win_wing_subpixel(c, py_bot)
+            if not qt and not qb:
+                continue
+            q = qt or qb
+            k1, k2 = quad_colors[q]
+            diag = c * 0.68 + r * 1.25
+            dist = abs(diag - sweep)
+            use_bright = (c < 7 or (14 <= c <= 20)) if q in ("tl", "tr") else (r < 11)
+            base_st = C[k1] if use_bright else C[k2]
+            if qt and qb:
+                if dist < 1.15:
+                    glyph, st = "█", C["shimmer2"]
+                elif dist < 2.6:
+                    glyph, st = "▓", C["shimmer1"]
+                else:
+                    glyph, st = "█", base_st
+            elif qt:
+                glyph = "▀"
+                st = C["shimmer1"] if dist < 2.2 else base_st
+            else:
+                glyph = "▄"
+                st = C["shimmer1"] if dist < 2.2 else base_st
+            cv.put(top_y + 1 + r, ox + c, glyph, st)
+
+    badge = f"◈ {badge_text}"
+    badge = clip(badge, 30)
+    bx = left_x + max(0, (30 - width(badge)) // 2)
+    cv.put(top_y + 16, bx, badge, C["sky_b"])
+
+
+# ---------------------------------------------------------------------------
+# Braille Dual Oscilloscope Renderer (2x4 sub-pixels per char)
+# ---------------------------------------------------------------------------
+BRAILLE_BITS = (
+    (0x01, 0x08),
+    (0x02, 0x10),
+    (0x04, 0x20),
+    (0x40, 0x80),
+)
+
+
+def render_braille_graph(cv, y0, x0, rows, cols, series_a, series_b):
+    if rows < 2 or cols < 10:
+        return
+    px_w = cols * 2
+    px_h = rows * 4
+
+    def sample(series):
+        pts = list(series)
+        if not pts:
+            return [0.0] * px_w
+        return ([None] * (px_w - len(pts)) + pts) if len(pts) < px_w else pts[-px_w:]
+
+    sa = sample(series_a)
+    sb = sample(series_b)
+    ga = [[0] * cols for _ in range(rows)]
+    gb = [[0] * cols for _ in range(rows)]
+
+    def plot(pts, grid, fill=False):
+        for px in range(px_w):
+            if pts[px] is None:
+                continue
+            v = max(0.0, min(1.0, pts[px]))
+            py = int((1.0 - v) * (px_h - 1))
+            cx, dx = px // 2, px % 2
+            if fill:
+                for fy in range(py, px_h):
+                    grid[fy // 4][cx] |= BRAILLE_BITS[fy % 4][dx]
+            else:
+                grid[py // 4][cx] |= BRAILLE_BITS[py % 4][dx]
+                if py + 1 < px_h:
+                    grid[(py + 1) // 4][cx] |= BRAILLE_BITS[(py + 1) % 4][dx]
+
+    if series_a:
+        plot(sa, ga, fill=True)
+    if series_b:
+        plot(sb, gb, fill=False)
+
+    for r in range(rows):
+        for c in range(cols):
+            ba, bb = ga[r][c], gb[r][c]
+            bits = ba | bb
+            if bits == 0:
+                cv.put(y0 + r, x0 + c, "·" if (r == rows - 1 and c % 4 == 0) else " ", C["muted"])
+            elif bb and not ba:
+                cv.put(y0 + r, x0 + c, chr(0x2800 | bits), C["cyan_b"])
+            elif bb and ba:
+                cv.put(y0 + r, x0 + c, chr(0x2800 | bits), C["sky_b"])
+            else:
+                cv.put(y0 + r, x0 + c, chr(0x2800 | bits), C["green"] if r < rows - 1 else C["green_dim"])
+
+
+# ---------------------------------------------------------------------------
+# Cross-Platform Real Hardware & Live Telemetry Collector
+# ---------------------------------------------------------------------------
+def _cmd_out(args, default="", timeout=1.5):
+    try:
+        kwargs = {
+            "stdin": subprocess.DEVNULL,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "stderr": subprocess.DEVNULL,
+            "timeout": timeout,
+        }
+        if IS_WIN:
+            kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+            root = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+            exe = r"WindowsPowerShell\v1.0\powershell.exe" if args[0] == "powershell" else args[0] + ".exe"
+            args = [os.path.join(root, exe), *args[1:]]
+        else:
+            base = "/usr/sbin" if args[0] in ("sysctl", "system_profiler", "netstat") else "/usr/bin"
+            args = [os.path.join(base, args[0]), *args[1:]]
+        return subprocess.check_output(args, **kwargs).strip()
+    except (OSError, subprocess.SubprocessError):
+        return default
+
+
+def is_public_ip(ip_str):
+    try:
+        obj = ipaddress.ip_address(ip_str)
+        return obj.is_global and not (
+            obj.is_private or obj.is_loopback or obj.is_link_local or obj.is_multicast or obj.is_reserved
+        )
+    except ValueError:
+        return False
+
+
+def _win_mem_info():
+    class MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_uint32),
+            ("dwMemoryLoad", ctypes.c_uint32),
+            ("ullTotalPhys", ctypes.c_uint64),
+            ("ullAvailPhys", ctypes.c_uint64),
+            ("ullTotalPageFile", ctypes.c_uint64),
+            ("ullAvailPageFile", ctypes.c_uint64),
+            ("ullTotalVirtual", ctypes.c_uint64),
+            ("ullAvailVirtual", ctypes.c_uint64),
+            ("ullAvailExtendedVirtual", ctypes.c_uint64),
+        ]
+    st = MEMORYSTATUSEX()
+    st.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+    if not kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    tot = st.ullTotalPhys / (1024 ** 3)
+    used = (st.ullTotalPhys - st.ullAvailPhys) / (1024 ** 3)
+    return tot, used
+
+
+def _win_cpu_times():
+    class FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+    idle, kern, user = FILETIME(), FILETIME(), FILETIME()
+    if not kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kern), ctypes.byref(user)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    def to_int(ft):
+        return (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+    return to_int(idle), to_int(kern) + to_int(user)
+
+
+def _format_uptime(seconds):
+    mins = int(seconds // 60)
+    days, rem = divmod(mins, 1440)
+    hrs, rem_m = divmod(rem, 60)
+    if days > 0:
+        return f"{days}d {hrs}h {rem_m}m"
+    return f"{hrs}h {rem_m}m"
+
+
+def get_static_specs(private=False, full=True):
+    host = socket.gethostname().split(".")[0]
+    user = os.environ.get("USER") or os.environ.get("USERNAME") or "operator"
+
+    if private:
+        user = "ops"
+        host = "win11-ws01" if IS_WIN else "m5-node"
+    if IS_WIN:
+        # Fast single PowerShell probe at startup only
+        ps = (
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+            "$os=Get-CimInstance Win32_OperatingSystem;"
+            "$cpu=Get-CimInstance Win32_Processor | Select-Object -First 1;"
+            "$video=Get-CimInstance Win32_VideoController;"
+            "$gpus=($video | Where-Object {$_.Name -notmatch 'Virtual|GameViewer|Basic'} | Select-Object -ExpandProperty Name);"
+            "if(-not $gpus){$gpus=($video | Select-Object -First 1 -ExpandProperty Name)};"
+            "$res=($video | Where-Object {$_.CurrentHorizontalResolution -gt 0} | Select-Object -First 1);"
+            "Write-Output ('OS=' + $os.Caption + ' (Build ' + $os.BuildNumber + ')');"
+            "Write-Output ('CPU=' + $cpu.Name.Trim());"
+            "Write-Output ('CORES=' + $cpu.NumberOfCores + 'C/' + $cpu.NumberOfLogicalProcessors + 'T');"
+            "Write-Output ('GPU=' + ($gpus -join ', '));"
+            "if($res){Write-Output ('RES=' + $res.CurrentHorizontalResolution + ' x ' + $res.CurrentVerticalResolution + ' @ ' + $res.CurrentRefreshRate + 'Hz')};"
+        )
+        raw = _cmd_out(["powershell", "-NoProfile", "-Command", ps], "", timeout=4.0) if full else ""
+        kv = {}
+        for line in raw.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                kv[k.strip()] = v.strip()
+
+        os_str = kv.get("OS", f"Windows {platform.release()} (Build {platform.version()})")
+        os_str = os_str.replace("Microsoft ", "").replace("专业版", "Pro").replace("企业版", "Enterprise").replace("家庭版", "Home")
+        cpu_raw = kv.get("CPU", platform.processor() or platform.machine())
+        cpu_clean = re.sub(r"\(R\)|\(TM\)|CPU\s*", "", cpu_raw)
+        cpu_clean = re.sub(r"\s+", " ", cpu_clean).strip()
+        cores_str = kv.get("CORES", f"{os.cpu_count() or 1}T")
+        gpu_str = kv.get("GPU") or "unavailable"
+        res_str = kv.get("RES") or "unavailable"
+        mem_tot, _ = _win_mem_info()
+        drive = os.environ.get("SystemDrive", "C:")
+        du = shutil.disk_usage(drive + "\\")
+        disk_tot = du.total / (1024 ** 3)
+        disk_used = du.used / (1024 ** 3)
+        return {
+            "user": user,
+            "host": host,
+            "chip": cpu_clean,
+            "soc_line": f"{cpu_clean} ({cores_str})",
+            "gpu": gpu_str,
+            "ncpu": os.cpu_count() or 1,
+            "mem_gb": mem_tot,
+            "os": os_str,
+            "kernel": f"NT {platform.version()} ({platform.machine()})",
+            "display": res_str,
+            "disk_total_gb": disk_tot,
+            "disk_used_gb": disk_used,
+            "disk_fs": drive,
+            "shell": "Windows Terminal" if os.getenv("WT_SESSION") else "Windows console",
+            "badge": f"{os_str.split(' (')[0].upper()} · {platform.machine()}",
+            "title_chip": f"{os_str.split(' (')[0].upper()} // {platform.machine()}",
+            "prompt": f"PS {user}@{host}> ",
+        }
+    else:
+        chip = _cmd_out(["sysctl", "-n", "machdep.cpu.brand_string"]) or platform.machine()
+        ncpu = os.cpu_count() or 1
+        mem_gb = int(_cmd_out(["sysctl", "-n", "hw.memsize"]) or 0) / (1024 ** 3)
+        os_ver = platform.mac_ver()[0]
+        os_build = _cmd_out(["sysctl", "-n", "kern.osversion"])
+        kernel = f"Darwin {platform.release()} {platform.machine()}"
+        disp = "unavailable"
+        gpu = "unavailable"
+        sp = _cmd_out(["system_profiler", "SPDisplaysDataType", "-json"], timeout=2.5) if full else ""
+        if sp:
+            import json
+            try:
+                cards = json.loads(sp).get("SPDisplaysDataType", [])
+                gpu = ", ".join(c.get("sppci_model") or c.get("_name", "") for c in cards) or gpu
+                for card in cards:
+                    for screen in card.get("spdisplays_ndrvs", []):
+                        disp = screen.get("_spdisplays_pixels") or screen.get("_spdisplays_resolution") or disp
+            except (ValueError, AttributeError, TypeError):
+                pass
+        st = os.statvfs("/")
+        disk_tot = (st.f_blocks * st.f_frsize) / (1024 ** 3)
+        disk_used = max(0.0, disk_tot - (st.f_bavail * st.f_frsize) / (1024 ** 3))
+        return {
+            "user": user,
+            "host": host,
+            "chip": chip,
+            "soc_line": f"{chip} ({ncpu} threads · {platform.machine()})",
+            "gpu": gpu,
+            "ncpu": ncpu,
+            "mem_gb": mem_gb,
+            "os": f"macOS {os_ver}" + (f" ({os_build})" if os_build else ""),
+            "kernel": kernel,
+            "display": disp,
+            "disk_total_gb": disk_tot,
+            "disk_used_gb": disk_used,
+            "disk_fs": "/",
+            "shell": f"{os.path.basename(os.environ.get('SHELL', '/bin/zsh'))} · {os.environ.get('TERM_PROGRAM') or os.environ.get('TERM', 'TTY')}",
+            "badge": f"{chip.upper()} · {platform.machine().upper()}",
+            "title_chip": chip.upper(),
+            "prompt": f"{user}@{host} ~ % ",
+        }
+
+
+class MacCounters:
+    """Mach HOST_CPU_LOAD_INFO, cumulative ticks over all logical CPUs."""
+    def __init__(self):
+        self.lib = ctypes.CDLL(None)
+        self.host = self.lib.mach_host_self()
+
+    def cpu_times(self):
+        ticks = (ctypes.c_uint32 * 4)()
+        count = ctypes.c_uint32(len(ticks))
+        if self.lib.host_statistics64(self.host, 3, ticks, ctypes.byref(count)) or count.value != 4:
+            raise OSError("HOST_CPU_LOAD_INFO unavailable")
+        return ticks[2], sum(ticks)
+
+
+def cpu_percent(previous, current):
+    if previous is None:
+        return None
+    idle = current[0] - previous[0]
+    total = current[1] - previous[1]
+    if total <= 0 or not 0 <= idle <= total:
+        return None
+    return 100 * (total - idle) / total
+
+
+def mac_memory(raw):
+    # Non-file-backed pages + wired and compressed physical storage, GiB.
+    page = re.search(r"page size of (\d+) bytes", raw)
+    counts = dict(re.findall(r"^([^:\n]+):\s*(\d+)\.", raw, re.MULTILINE))
+    fields = ("Anonymous pages", "Pages wired down", "Pages occupied by compressor")
+    if page and all(k in counts for k in fields):
+        return int(page[1]) * sum(int(counts[k]) for k in fields) / 2**30
+    return None
+
+
+class TelemetryPoller:
+    """One producer publishes complete snapshots. No shell command runs on the UI thread."""
+    def __init__(self, specs, private=False):
+        self.private = private
+        self.lock = threading.Lock()
+        self.stop_evt = threading.Event()
+        self.cpu_times = _win_cpu_times if IS_WIN else MacCounters().cpu_times
+        self.previous = None
+        self.boot = None
+        self.slow_due = self.peers_due = 0
+        self.data = {
+            "specs": specs, "uptime": "...", "cpu_pct": None, "load_str": "",
+            "mem_used_gb": None, "power": "", "pub_peers": None,
+            "sample": 0, "private": private, "error": "",
+        }
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def _poll_pub_peers(self):
+        peers = []
+        if self.private:
+            return []
+        ns = _cmd_out(["netstat", "-an"] if IS_WIN else ["netstat", "-Wan", "-p", "tcp"], None)
+        if ns is None:
+            return None
+        for line in ns.splitlines():
+            parts = line.split()
+            if len(parts) < (4 if IS_WIN else 6) or parts[-1] != "ESTABLISHED":
+                continue
+            if not parts[0].lower().startswith("tcp"):
+                continue
+            remote = parts[2 if IS_WIN else 4]
+            addr, _, port = remote.rpartition(":" if IS_WIN else ".")
+            addr = addr.strip("[]")
+            if port.isdigit() and is_public_ip(addr):
+                peers.append(f"[{addr}]:{port}" if ":" in addr else f"{addr}:{port}")
+        return list(dict.fromkeys(peers))
+
+    def _poll_once(self):
+        now = time.monotonic()
+        data = self.snapshot()
+        specs = data["specs"]
+        current = self.cpu_times()
+        data["cpu_pct"] = cpu_percent(self.previous, current)
+        self.previous = current
+        if IS_WIN:
+            data["mem_used_gb"] = _win_mem_info()[1]
+            data["uptime"] = _format_uptime(kernel32.GetTickCount64() / 1000)
+            data["load_str"] = f"{specs['ncpu']} logical cores"
+        else:
+            data["load_str"] = "load " + " ".join(f"{v:.2f}" for v in os.getloadavg())
+            data["mem_used_gb"] = mac_memory(_cmd_out(["vm_stat"]))
+            if not self.boot:
+                boot = re.search(r"sec = (\d+)", _cmd_out(["sysctl", "-n", "kern.boottime"]))
+                self.boot = int(boot[1]) if boot else None
+            data["uptime"] = _format_uptime(time.time() - self.boot) if self.boot else "n/a"
+        if now >= self.slow_due and not self.stop_evt.is_set():
+            self.slow_due = now + 30
+            if not IS_WIN:
+                pm = _cmd_out(["pmset", "-g", "batt"])
+                match = re.search(r"(\d+%);\s*([^;]+)", pm)
+                data["power"] = f"{match[1]} · {match[2].strip()}" if match else ("AC" if "AC Power" in pm else "")
+            du = shutil.disk_usage(specs["disk_fs"] + "\\" if IS_WIN else "/")
+            total = du.total / 2**30
+            data["specs"] = dict(specs, disk_total_gb=total, disk_used_gb=total - du.free / 2**30)
+        if now >= self.peers_due and not self.stop_evt.is_set():
+            self.peers_due = now + 5
+            data["pub_peers"] = self._poll_pub_peers()
+        data["sample"] += 1
+        data["error"] = ""
+        with self.lock:
+            self.data = data
+
+    def _loop(self):
+        first = True
+        while not self.stop_evt.is_set():
+            try:
+                if first:
+                    self.previous = self.cpu_times()
+                    specs = get_static_specs(self.private)
+                    with self.lock:
+                        self.data["specs"] = specs
+                    first = False
+                if self.stop_evt.is_set():
+                    return
+                self._poll_once()
+            except (OSError, ValueError, AttributeError) as exc:
+                with self.lock:
+                    self.data.update(cpu_pct=None, mem_used_gb=None, pub_peers=None,
+                                     error=type(exc).__name__)
+            self.stop_evt.wait(1.0)
+
+    def snapshot(self):
+        with self.lock:
+            return dict(self.data)
+
+    def stop(self):
+        self.stop_evt.set()
+        self.thread.join(timeout=0.25)
+
+
+# ---------------------------------------------------------------------------
+# 50 OS-aware simulations, isolated from live telemetry
+# ---------------------------------------------------------------------------
+def build_command_library():
+    p1, p2 = "1.1.1.1:443", "140.82.121.4:443"
+    p1_host = p1.rsplit(":", 1)[0]
+    p2_host = p2.rsplit(":", 1)[0]
+
+    # OS-native route & trace commands so local shell never runs impossible OS binaries
+    if IS_WIN:
+        local_route_cmd = "wg show wg0 endpoints; netsh interface ipv6 show routes | Select-Object -First 8"
+        local_trace_cmd = "Get-NetTCPConnection -State Established | Select-Object -First 5 RemoteAddress,RemotePort,OwningProcess"
+        local_trace_out = [
+            ("white", "RemoteAddress       RemotePort  OwningProcess"),
+            ("green", f"{p1_host:<19} 443         6840"),
+            ("green", "95.216.144.28       51820       4112"),
+            ("green", "140.82.121.4        443         9204"),
+            ("cyan",  "Windows Filtering Platform (WFP): 0 blocked egress flows"),
+        ]
+        local_bench_cmd = "fio --name=nvme-verify --ioengine=windowsaio --rw=randread --bs=16k --iodepth=32 --size=256m --verify=crc32c"
+    else:
+        local_route_cmd = "wg show utun4 endpoints && netstat -rn -f inet6 | head -n 6"
+        local_trace_cmd = "sudo dtrace -q -n 'syscall:::entry /pid != 0/ { @[probefunc] = count(); }'"
+        local_trace_out = [
+            ("cyan",  "Sampling Darwin XNU syscall table for 500ms ..."),
+            ("green", "  kevent64                 1,482   avg  8.1 us"),
+            ("green", "  mach_vm_protect            319   avg 11.4 us"),
+            ("green", "  psynch_cvwait              274   avg 19.7 us"),
+            ("white", "Sample complete: 0 anomalous traps · arm64e PAC intact"),
+        ]
+        local_bench_cmd = "fio --name=apfs-verify --ioengine=posixaio --rw=randread --bs=16k --iodepth=32 --size=256m --verify=crc32c"
+
+    return [
+        # 01 OpenBGPD IPv6 RIB
+        (
+            "ssh ops@eu-fra-01 \"bgpctl show rib 2606:4700::/32 detail\"",
+            [
+                ("white", "BGP routing table entry for 2606:4700::/32  [RPKI: valid]"),
+                ("cyan",  "  AS-Path : 3356 1299 13335  (origin IGP, localpref 180, med 12)"),
+                ("green", "  Nexthop : 2001:470:0:503::1 via eth0 (metric 14, best)"),
+                ("cyan",  "  Status  : valid, best, active · converged in 11.4ms"),
+            ],
+        ),
+        # 02 OpenSSL 3.5 real TLS 1.3 Post-Quantum KeyShare probe
+        (
+            f"openssl s_client -connect {p1} -tls1_3 -groups X25519MLKEM768 -brief </dev/null" if not IS_WIN
+            else f"openssl s_client -connect {p1} -tls1_3 -groups X25519MLKEM768 -brief",
+            [
+                ("cyan",  f"CONNECTION ESTABLISHED -> {p1}"),
+                ("green", "  Protocol version : TLSv1.3"),
+                ("green", "  Ciphersuite      : TLS_AES_256_GCM_SHA384"),
+                ("white", "  Negotiated Group : X25519MLKEM768 (FIPS-203 hybrid KEX)"),
+                ("green", "  Verification     : OK (OCSP stapled · 14.2ms handshake)"),
+            ],
+        ),
+        # 03 Kubernetes EU production cluster (conventional Hetzner/OVH IPs, no Tor IP)
+        (
+            "kubectl --context=prod-eu-central get nodes -o wide",
+            [
+                ("white", "NAME             STATUS   ROLES           AGE   VERSION   EXTERNAL-IP"),
+                ("green", "eu-fra-ctrl-01   Ready    control-plane   84d   v1.32.4   95.216.144.28"),
+                ("green", "eu-fra-gpu-02    Ready    worker,nvlink   84d   v1.32.4   116.203.84.19"),
+                ("green", "eu-rbx-edge-04   Ready    ingress,ebpf    41d   v1.32.4   51.89.162.41"),
+                ("cyan",  "Quorum healthy: 3/3 nodes Ready · Cilium eBPF datapath active"),
+            ],
+        ),
+        # 04 OpenSSL 3.5 real ML-KEM-1024 decapsulation (-decap, NOT -verify!)
+        (
+            "openssl pkeyutl -decap -inkey mlkem1024.pem -in session.ct -secret shared.bin && sha256sum shared.bin",
+            [
+                ("cyan",  "Decapsulating FIPS-203 ML-KEM-1024 ciphertext (1568 bytes) ..."),
+                ("green", "  Algorithm    : ML-KEM-1024 (k=4, q=3329, NIST Level 5)"),
+                ("white", "  4e8b2a19c7d031f6a5209c88e1b4437f9c1204a8e610b2d3  shared.bin"),
+                ("green", "  Status       : 32-byte shared secret derived in 0.14ms"),
+            ],
+        ),
+        # 05 OpenSSL 3.5 real ML-DSA-87 post-quantum signature verification
+        (
+            "openssl pkeyutl -verify -pubin -inkey mldsa87.pub -rawin -in release.tar.zst -sigfile release.sig",
+            [
+                ("cyan",  "Verifying FIPS-204 ML-DSA-87 detached signature (4627 bytes) ..."),
+                ("green", "  Signer Key   : SHA256:7b429c11e0a84412d9f3610c88a219ef"),
+                ("white", "  Signature Verified Successfully"),
+            ],
+        ),
+        # 06 OS-native WireGuard + IPv6 routes
+        (
+            local_route_cmd,
+            [
+                ("white", "interface: wg/utun  (Noise_IKpsk2 · ChaCha20Poly1305)"),
+                ("green", "  peer: 9f3aK8m2...xL0cQ=   endpoint: 95.216.144.28:51820"),
+                ("green", "  transfer: 418.2 MiB rx, 129.4 MiB tx · latest handshake: 14s ago"),
+                ("cyan",  "  2a01:4f8:c0c:8e12::/64  via 2001:470:0:503::1  metric 20"),
+            ],
+        ),
+        # 07 OS-native kernel / socket trace
+        (local_trace_cmd, local_trace_out),
+        # 08 Cosign Sigstore SLSA Level 3 verification
+        (
+            "cosign verify --certificate-identity-regexp='.*release.*' --certificate-oidc-issuer=https://token.actions.githubusercontent.com ghcr.io/core/engine:v4.8",
+            [
+                ("cyan",  "Verifying Fulcio cert & Rekor transparency log ..."),
+                ("green", "  Digest   : sha256:8a4f2c9011d7b3e56f092c1e8b4d0032fa91c8e2"),
+                ("white", "  Verified : SLSA Level 3 provenance OK · Rekor index #94,812,004"),
+            ],
+        ),
+        # 09 IPv6 MTR ASN backbone trace
+        (
+            "ssh ops@eu-fra-01 \"mtr -6 -r -c 3 --aslookup 2606:4700:4700::1111\"",
+            [
+                ("white", "HOST                            ASN       LOSS%   AVG    BEST   WRST"),
+                ("green", "1. 2001:470:0:503::1            AS6939     0.0%   6.2ms  5.9ms  6.8ms"),
+                ("green", "2. 2001:7f8:1::a500:3356:1      AS3356     0.0%  12.4ms 11.8ms 13.1ms"),
+                ("green", "3. 2001:504:0:2::1299:1         AS1299     0.0%  15.7ms 15.1ms 16.4ms"),
+                ("cyan",  "4. 2606:4700:4700::1111         AS13335    0.0%  17.2ms 16.9ms 17.8ms"),
+            ],
+        ),
+        # 10 Git GPG commit audit
+        (
+            "git verify-commit HEAD && git log -n 3 --show-signature --oneline",
+            [
+                ("green", "gpg: Good signature from \"Release Engineering <sec@core-infra.io>\""),
+                ("cyan",  "Primary key fingerprint: 7B42 9C11 E0A8 4412 D9F3 610C 88A2 19EF"),
+                ("white", "a91f4c2 (HEAD -> main) perf(simd): vectorize poly1305 neon/avx2 blocks"),
+                ("green", "7d02e18 fix(bgp): enforce strict RPKI ROA validation on transit peer"),
+            ],
+        ),
+        # 11 Remote Linux TCP BBRv2 socket stats
+        (
+            f"ssh ops@eu-fra-01 \"ss -tin state established dst {p2_host}\"",
+            [
+                ("cyan",  f"State  Recv-Q Send-Q  Peer: {p2}"),
+                ("green", "  bbr wscale:9,7 rto:214 rtt:18.4/2.1 cwnd:128 pacing_rate 412.6Mbps"),
+                ("white", "  bytes_acked:48291044 segs_out:34102 retrans:0/0 ecn:enabled"),
+            ],
+        ),
+        # 12 PostgreSQL real pg_stat_replication VIEW (no parentheses!)
+        (
+            "psql \"sslmode=verify-full host=db-eu-01.infra.net\" -c \"SELECT application_name, state, sync_state, replay_lag, sent_lsn FROM pg_stat_replication;\"",
+            [
+                ("cyan",  "TLSv1.3 connected (db-eu-01.infra.net -> 95.216.144.28:5432)"),
+                ("white", " application_name |   state   | sync_state |   replay_lag    |   sent_lsn"),
+                ("green", " standby-zur-02   | streaming | sync       | 00:00:00.004112 | 8C/4A91F200"),
+                ("green", " standby-tok-03   | streaming | quorum     | 00:00:00.019480 | 8C/4A91E980"),
+                ("white", "(2 rows)"),
+            ],
+        ),
+        # 13 Real snarkjs Groth16 BN254 verification
+        (
+            "snarkjs groth16 verify verification_key.json public.json proof.json",
+            [
+                ("cyan",  "[INFO]  snarkJS: Checking BN254 pairing e(A,B) == e(alpha,beta)*e(vk_x,gamma)*e(C,delta)"),
+                ("green", "[INFO]  snarkJS: Public inputs hash 0x7b91e4a209c8441fa31088d1"),
+                ("white", "[INFO]  snarkJS: OK!  (verified in 9.4ms)"),
+            ],
+        ),
+        # 14 Real fio NVMe benchmark
+        (
+            local_bench_cmd,
+            [
+                ("cyan",  "nvme-verify: (groupid=0, jobs=1): err= 0: pid=14820"),
+                ("green", "  read: IOPS=248k, BW=3875MiB/s (4063MB/s)  clat avg=124.2us p99=218.0us"),
+                ("white", "  crc32c verify: 256MiB/256MiB OK · 0 sector corruption"),
+            ],
+        ),
+        # 15 Remote NVIDIA H100/A100 GPU cluster nvidia-smi
+        (
+            "ssh gpu-fra-02 \"nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,temperature.gpu,power.draw --format=csv\"",
+            [
+                ("white", "index, name, utilization.gpu [%], memory.used [MiB], temperature.gpu, power.draw [W]"),
+                ("green", "0, NVIDIA H100 80GB HBM3, 94 %, 71420 MiB, 64, 582.40 W"),
+                ("green", "1, NVIDIA H100 80GB HBM3, 96 %, 72110 MiB, 66, 594.10 W"),
+                ("cyan",  "NVLink 4.0 fabric: 900 GB/s bidirectional · 0 ECC Xid errors"),
+            ],
+        ),
+        # 16 Remote Linux XDP/eBPF firewall
+        (
+            "ssh ops@eu-fra-01 \"sudo bpftool prog show pinned /sys/fs/bpf/xdp_edge_shield\"",
+            [
+                ("white", "142: xdp  name xdp_syn_cookie_v6  tag 8f31c0a94b22e107  gpl"),
+                ("green", "  loaded_at 2026-11-18T03:12:04+0000  xlated 1840B  jited 1124B"),
+                ("cyan",  "  run_cnt 91482110  avg_ns 34ns/pkt  map_ids 18,19,24  btf_id 61"),
+            ],
+        ),
+        # 17 Remote Linux Chrony NTS Stratum-1 clock
+        (
+            "ssh ops@eu-fra-01 \"chronyc -n sources && chronyc tracking\"",
+            [
+                ("white", "MS Name/IP address           Stratum Poll Reach LastRx Last sample"),
+                ("green", "^* 2606:4700:f1::123               3    6   377    19  -142us[ -168us] +/- 4.1ms"),
+                ("green", "^+ 2001:4860:4806::                1    6   377    22  +211us[ +185us] +/- 6.8ms"),
+                ("cyan",  "System time: 0.000142s slow of NTP time · NTS-KE authenticated"),
+            ],
+        ),
+        # 18 Remote Ceph distributed storage
+        (
+            "ssh ops@eu-fra-01 \"ceph -s && ceph osd perf | head -n 4\"",
+            [
+                ("cyan",  "cluster: id=9e4b1c0a-77d2-41f8-a0c9-1823e4f91b02  health: HEALTH_OK"),
+                ("green", "  mon: 5 daemons, quorum fra-01,fra-02,zur-01,ams-01,lon-01"),
+                ("green", "  osd: 48 osds: 48 up, 48 in · 1.42 PiB raw · 312 TiB used (21.9%)"),
+                ("white", "  client: 4.8 GiB/s rd, 2.1 GiB/s wr, 64.2k op/s · p99 commit 1.1ms"),
+            ],
+        ),
+        # 19 Remote objdump real libcrypto disassembly
+        (
+            "ssh ops@eu-fra-01 \"objdump -d --disassemble=ChaCha20_ctr32 /usr/lib/x86_64-linux-gnu/libcrypto.so.3 | head -n 8\"",
+            [
+                ("cyan",  "000000000018a400 <ChaCha20_ctr32>:"),
+                ("green", "  18a400: f3 0f 1e fa             endbr64"),
+                ("green", "  18a404: 48 85 d2                test   %rdx,%rdx"),
+                ("green", "  18a407: 74 4f                   je     18a458 <ChaCha20_ctr32+0x58>"),
+                ("white", "  18a409: c5 fe 6f 01             vmovdqu (%rcx),%ymm0"),
+            ],
+        ),
+        # 20 Rust cargo release PQC tests
+        (
+            "cargo test --release -- --nocapture pqc_kem_roundtrip",
+            [
+                ("cyan",  "   Running unittests src/lib.rs (target/release/deps/pqc_core-9a4e1c)"),
+                ("green", "test kem::ml_kem_1024_encap_decap ... ok (0.19ms)"),
+                ("green", "test sig::ml_dsa_87_batch_verify  ... ok (1.42ms)"),
+                ("white", "test result: ok. 2 passed; 0 failed; 0 ignored; finished in 0.01s"),
+            ],
+        ),
+        # 21 Terraform Anycast state drift check
+        (
+            "terraform -chdir=infra/global-anycast plan -refresh-only -no-color",
+            [
+                ("cyan",  "Refreshing remote state on s3://tf-state-eu-central/anycast.tfstate ..."),
+                ("green", "  cloudflare_magic_transit.pop[0]: Refreshing state... [id=fra-zur-tyo]"),
+                ("white", "No changes. Your infrastructure matches the configuration."),
+            ],
+        ),
+        # 22 ClickHouse NetFlow v9 billion-row aggregation
+        (
+            "clickhouse-client --secure --host ch-fra-01.telemetry.net -q \"SELECT pop, count(), round(avg(rtt_ms),1) FROM netflow_v9 GROUP BY pop\"",
+            [
+                ("cyan",  "Connected to ClickHouse 25.3 (95.216.144.28:9440, TLS1.3 verified)"),
+                ("white", "┌─pop────┬────count()─┬─avg_rtt─┐"),
+                ("green", "│ EU-FRA │ 482,910,442│    11.4 │"),
+                ("green", "│ AP-TYO │ 319,044,819│    24.8 │"),
+                ("white", "└────────┴────────────┴─────────┘  (0.084 sec · 801.9M rows)"),
+            ],
+        ),
+        # 23 Hardware PTP NIC timestamping (ethtool + phc_ctl)
+        (
+            "ssh ops@eu-fra-01 \"ethtool -T ens3f0 && sudo phc_ctl ens3f0 cmp\"",
+            [
+                ("cyan",  "Time stamping parameters for ens3f0 (PTP Hardware Clock: 0):"),
+                ("green", "  Capabilities : hardware-transmit, hardware-receive, hardware-raw-clock"),
+                ("white", "  phc_ctl[ens3f0]: offset from CLOCK_REALTIME is -184ns"),
+            ],
+        ),
+        # 24 Real TPM 2.0 remote attestation (tpm2_quote)
+        (
+            "ssh ops@eu-fra-01 \"sudo tpm2_quote -c 0x81010002 -l sha256:0,2,7 -q 9f3a8c11e4027bd9 -m /tmp/q.msg -s /tmp/q.sig\"",
+            [
+                ("cyan",  "quoted: 4a90ff54434780180022000b3b89c14e9021a77f..."),
+                ("green", "  pcr[0] Firmware : 3b89c14e9021a77f88c40219e4a1...  [MATCH]"),
+                ("green", "  pcr[7] SecBoot  : 9a02e4c188f03d127e9044a8b1c0...  [MATCH]"),
+                ("white", "  signature: alg=ecdsa sha256 · quote verified fresh"),
+            ],
+        ),
+        # 25 Helm release status
+        (
+            "helm list -A --kube-context prod-eu-central",
+            [
+                ("white", "NAME             NAMESPACE     REVISION  STATUS    CHART"),
+                ("green", "cilium           kube-system   14        deployed  cilium-1.17.2"),
+                ("green", "cert-manager     security      9         deployed  cert-manager-v1.17.1"),
+                ("green", "envoy-gateway    ingress       22        deployed  gateway-helm-v1.3.0"),
+            ],
+        ),
+        # 26 Cilium eBPF CNI mesh status
+        (
+            "cilium status --context prod-eu-central",
+            [
+                ("green", "  Cilium          : OK (3/3 pods ready · eBPF kube-proxy replacement)"),
+                ("green", "  Operator        : OK (2/2 pods ready)"),
+                ("cyan",  "  ClusterMesh     : 3 clusters connected (eu-fra, eu-zur, ap-tyo)"),
+                ("white", "  Encryption      : WireGuard node-to-node transparent encryption ON"),
+            ],
+        ),
+        # 27 HashiCorp Vault HSM status
+        (
+            "vault status -address=https://vault-eu-01.infra.net:8200",
+            [
+                ("white", "Key                Value"),
+                ("green", "Seal Type          pkcs11 (CloudHSM Auto-Unseal)"),
+                ("green", "Sealed             false"),
+                ("cyan",  "HA Mode            active (Raft cluster: 5/5 voters healthy)"),
+            ],
+        ),
+        # 28 Consul multi-DC mesh
+        (
+            "consul members -http-addr=https://consul-eu.infra.net:8501",
+            [
+                ("white", "Node             Address             Status  Type    DC"),
+                ("green", "consul-fra-01    95.216.144.28:8301  alive   server  eu-fra"),
+                ("green", "consul-zur-01    116.203.84.19:8301  alive   server  eu-zur"),
+                ("green", "consul-rbx-01    51.89.162.41:8301   alive   client  eu-rbx"),
+            ],
+        ),
+        # 29 Nomad Raft consensus
+        (
+            "nomad server members -address=https://nomad-eu.infra.net:4646",
+            [
+                ("white", "Name                Address         Port  Status  Leader  Raft Version"),
+                ("green", "nomad-fra-01.eu     95.216.144.28   4648  alive   true    3"),
+                ("green", "nomad-fra-02.eu     116.203.84.19   4648  alive   false   3"),
+                ("green", "nomad-rbx-03.eu     51.89.162.41    4648  alive   false   3"),
+            ],
+        ),
+        # 30 Redis Cluster TLS health
+        (
+            "redis-cli --tls -h redis-fra-01.infra.net -p 6379 CLUSTER INFO",
+            [
+                ("green", "cluster_state:ok"),
+                ("green", "cluster_slots_assigned:16384  cluster_slots_ok:16384  cluster_slots_fail:0"),
+                ("cyan",  "cluster_known_nodes:6  cluster_size:3  cluster_current_epoch:19"),
+            ],
+        ),
+        # 31 Kafka consumer lag check
+        (
+            "kafka-consumer-groups.sh --bootstrap-server kafka-eu-01.infra.net:9093 --describe --group risk-engine",
+            [
+                ("white", "GROUP        TOPIC             PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG"),
+                ("green", "risk-engine  ticks.l3.orderbk  0          984120442       984120442       0"),
+                ("green", "risk-engine  ticks.l3.orderbk  1          984119881       984119881       0"),
+                ("cyan",  "Zero consumer lag across 16 partitions (SASL/SCRAM-SHA-512 + TLS1.3)"),
+            ],
+        ),
+        # 32 etcd Raft status table
+        (
+            "etcdctl --endpoints=https://95.216.144.28:2379,https://116.203.84.19:2379 endpoint status --write-out=table",
+            [
+                ("white", "+----------------------------+------------------+---------+-----------+"),
+                ("green", "| https://95.216.144.28:2379 | 8e9e05c52164694d |  true   |  142 MB   |"),
+                ("green", "| https://116.203.84.19:2379 | 4c11a8b09f3201e7 |  false  |  142 MB   |"),
+                ("white", "+----------------------------+------------------+---------+-----------+"),
+            ],
+        ),
+        # 33 Prometheus p99 SLA query
+        (
+            "promtool query instant https://prom-eu.infra.net 'histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket[5m])) by (le, pop))'",
+            [
+                ("green", "{pop=\"eu-fra\"} => 0.0118 @1798314800"),
+                ("green", "{pop=\"eu-zur\"} => 0.0142 @1798314800"),
+                ("cyan",  "{pop=\"ap-tyo\"} => 0.0196 @1798314800  (SLA budget remaining: 99.94%)"),
+            ],
+        ),
+        # 34 DNSSEC cryptographic validation via 1.1.1.1
+        (
+            "dig +dnssec +short @1.1.1.1 cloudflare.com AAAA",
+            [
+                ("green", "2606:4700::6810:84e5"),
+                ("green", "2606:4700::6810:85e5"),
+                ("cyan",  "RRSIG AAAA 13 2 300 ... flags: qr rd ra ad (Authenticated Data OK)"),
+            ],
+        ),
+        # 35 HTTP/3 QUIC edge probe
+        (
+            "curl -sI --http3-only https://1.1.1.1/cdn-cgi/trace",
+            [
+                ("white", "HTTP/3 200"),
+                ("green", "alt-svc: h3=\":443\"; ma=86400"),
+                ("cyan",  "cf-ray: 91a4c8e20f11-FRA · tls=TLSv1.3 · kex=X25519MLKEM768"),
+            ],
+        ),
+        # 36 Remote Linux nftables kernel filter
+        (
+            "ssh ops@eu-fra-01 \"sudo nft list table inet edge_filter | head -n 10\"",
+            [
+                ("white", "table inet edge_filter {"),
+                ("green", "  chain input { type filter hook input priority 0; policy drop;"),
+                ("green", "    ct state established,related accept"),
+                ("cyan",  "    ip6 saddr 2a01:4f8:c0c::/48 tcp dport 443 accept  # packets 48.2M"),
+                ("white", "  }"),
+            ],
+        ),
+        # 37 Remote Linux perf hardware PMU counters
+        (
+            "ssh ops@eu-fra-01 \"sudo perf stat -a -e cycles,instructions,cache-misses sleep 1\"",
+            [
+                ("cyan",  "Performance counter stats for 'system wide':"),
+                ("green", "  18,412,904,118  cycles                    # 3.42 GHz"),
+                ("green", "  41,982,110,402  instructions              # 2.28 insn per cycle"),
+                ("white", "      14,209,811  cache-misses              # 0.84% of all L3 refs"),
+            ],
+        ),
+        # 38 Remote Linux L4 IPVS load balancer
+        (
+            "ssh ops@eu-fra-01 \"sudo ipvsadm -Ln --stats\"",
+            [
+                ("white", "Prot LocalAddress:Port               Conns   InPkts  OutPkts   InBytes"),
+                ("green", "TCP  95.216.144.28:443              482910   94.2M    112.8M    68.4G"),
+                ("cyan",  "  -> 116.203.84.19:443 (Route)      241502   47.1M     56.4M    34.2G"),
+                ("cyan",  "  -> 51.89.162.41:443  (Route)      241408   47.1M     56.4M    34.2G"),
+            ],
+        ),
+        # 39 Remote OpenZFS pool scrub & compression
+        (
+            "ssh ops@eu-fra-01 \"zpool status -x && zfs list -o name,used,avail,compressratio\"",
+            [
+                ("green", "all pools are healthy (last scrub: 0 errors repaired)"),
+                ("white", "NAME             USED   AVAIL  RATIO"),
+                ("green", "tank/nvme-wal    1.84T  12.6T  2.14x"),
+                ("green", "tank/clickhouse  6.42T  12.6T  3.82x"),
+            ],
+        ),
+        # 40 Remote NVMe PCIe Gen4 SMART health
+        (
+            "ssh ops@eu-fra-01 \"sudo nvme smart-log /dev/nvme0n1 | head -n 8\"",
+            [
+                ("cyan",  "Smart Log for NVME device:nvme0n1 namespace-id:ffffffff"),
+                ("green", "  critical_warning : 0     temperature : 38 C (311 Kelvin)"),
+                ("green", "  available_spare  : 100%  percentage_used : 2%"),
+                ("white", "  media_errors     : 0     num_err_log_entries : 0"),
+            ],
+        ),
+        # 41 Remote BIRD2 BGP daemon sessions
+        (
+            "ssh ops@eu-fra-01 \"sudo birdc show protocols\"",
+            [
+                ("white", "Name         Proto    Table    State  Since       Info"),
+                ("green", "lumen_v6     BGP      master6  up     2026-10-02  Established"),
+                ("green", "arelion_v6   BGP      master6  up     2026-10-02  Established"),
+                ("green", "decix_rs1    BGP      master6  up     2026-11-14  Established"),
+            ],
+        ),
+        # 42 Remote HAProxy live runtime stats
+        (
+            "ssh ops@eu-fra-01 \"echo 'show info' | sudo socat stdio /run/haproxy/admin.sock | grep -E 'Uptime:|CurrConns:|CurrSslConns:|ConnRate:'\"",
+            [
+                ("green", "Uptime: 84d 11h 42m 19s"),
+                ("cyan",  "CurrConns: 14,820   CurrSslConns: 14,820 (100% TLS1.3)"),
+                ("white", "ConnRate: 2,418/s   MaxConnRate: 18,900/s"),
+            ],
+        ),
+        # 43 OCI multi-arch image manifest inspect
+        (
+            "docker buildx imagetools inspect ghcr.io/core/engine:v4.8",
+            [
+                ("white", "Name:      ghcr.io/core/engine:v4.8"),
+                ("green", "MediaType: application/vnd.oci.image.index.v1+json"),
+                ("cyan",  "  Platform: linux/amd64  Digest: sha256:9f2a01c4e812...71b0"),
+                ("cyan",  "  Platform: linux/arm64  Digest: sha256:4c8e7b11a094...32d9"),
+            ],
+        ),
+        # 44 Trivy zero-CVE image scan
+        (
+            "trivy image --severity CRITICAL,HIGH --ignore-unfixed ghcr.io/core/engine:v4.8",
+            [
+                ("cyan",  "ghcr.io/core/engine:v4.8 (distroless static-debian12)"),
+                ("green", "  Total: 0 (HIGH: 0, CRITICAL: 0)"),
+                ("white", "  SBOM verified · distroless rootfs contains 0 shells"),
+            ],
+        ),
+        # 45 Syft SBOM inventory
+        (
+            "syft ghcr.io/core/engine:v4.8 -o spdx-json | jq '.packages | length'",
+            [
+                ("cyan",  "Cataloged OCI layers (distroless/static · 14.2 MiB compressed)"),
+                ("white", "18"),
+                ("green", "  All 18 SPDX-2.3 components pinned by SHA-256 digest"),
+            ],
+        ),
+        # 46 GitHub Artifact Attestation verify
+        (
+            "gh attestation verify engine-v4.8.tar.zst --owner core-infra",
+            [
+                ("green", "Loaded digest sha256:8a4f2c9011d7b3e56f092c1e8b4d0032fa91c8e2"),
+                ("green", "Loaded 1 attestation from GitHub API"),
+                ("white", "✓ Verification succeeded!  Predicate: https://slsa.dev/provenance/v1"),
+            ],
+        ),
+        # 47 Remote vLLM FP8 GPU inference health
+        (
+            "ssh gpu-fra-02 \"curl -s https://vllm-fra-02.infra.net/metrics | grep -E 'vllm:num_requests_running|vllm:gpu_cache_usage_perc'\"",
+            [
+                ("green", "vllm:num_requests_running{model=\"Qwen3-72B-FP8\"} 18.0"),
+                ("cyan",  "vllm:gpu_cache_usage_perc{model=\"Qwen3-72B-FP8\"} 0.412"),
+                ("white", "  TP=4 NVLink · TTFT p95=41ms · throughput=1,920 tok/s"),
+            ],
+        ),
+        # 48 Remote Linux kernel sysctl hardening check
+        (
+            "ssh ops@eu-fra-01 \"sysctl net.core.rmem_max net.ipv4.tcp_congestion_control kernel.unprivileged_bpf_disabled\"",
+            [
+                ("green", "net.core.rmem_max = 67108864"),
+                ("green", "net.ipv4.tcp_congestion_control = bbr"),
+                ("cyan",  "kernel.unprivileged_bpf_disabled = 1"),
+            ],
+        ),
+        # 49 Remote systemd sandboxing security score
+        (
+            "ssh ops@eu-fra-01 \"systemd-analyze security engine.service | tail -n 3\"",
+            [
+                ("green", "  PrivateNetwork=no  ProtectSystem=strict  MemoryDenyWriteExecute=yes"),
+                ("white", "-> Overall exposure level for engine.service: 1.4 SAFE"),
+            ],
+        ),
+        # 50 Remote server ECC DDR5 memory DIMMs
+        (
+            "ssh ops@eu-fra-01 \"sudo dmidecode -t memory | grep -E 'Size:|Type:|Speed:|Error Correction' | head -n 6\"",
+            [
+                ("cyan",  "  Error Correction Type: Multi-bit ECC"),
+                ("green", "  Size: 64 GB   Type: DDR5   Speed: 4800 MT/s (8x64GB = 512 GB)"),
+                ("white", "  EDAC mc0/mc1: 0 uncorrected errors · 0 corrected errors"),
+            ],
+        ),
+    ]
+
+
+IDLE_EVENTS = [
+    "[sync]   bgp6 peer 2001:470:0:503::1 keepalive ok · rtt 12.4ms",
+    "[pqc]    X25519MLKEM768 ephemeral key rotated · sha256:9f3a..c10e",
+    "[ebpf]   cilium datapath map check passed · 0 drops / 184k pkts",
+    "[rpki]   validated 214,892 IPv6 ROA prefixes via AS1299 cache",
+    "[wg-04]  tunnel 95.216.144.28:51820 rekeyed · Noise_IKpsk2 ok",
+    "[nts]    stratum-1 clock discipline locked · offset -142us",
+    "[ceph]   eu-mesh-01 deep-scrub clean · 48/48 OSDs healthy",
+    "[rekor]  sigstore transparency checkpoint #94,812,004 verified",
+    "[zkp]    groth16 verifier key cache warm · BN254 pairing ready",
+    "[click]  netflow_v9 ingest stream steady · 142k events/sec",
+    "[tpm2]   PCR[0,2,7] remote attestation quote valid · 0 drift",
+    "[etcd]   eu-fra raft heartbeat nominal · leader 95.216.144.28",
+    "[vault]  pkcs11 HSM auto-unseal lease renewed · 5/5 voters",
+    "[zfs]    tank/nvme-wal scrub complete · 0 checksum errors",
+]
+
+
+# ---------------------------------------------------------------------------
+# Cyber HUD Progress Bar & 3-Card Top Telemetry Renderer
+# ---------------------------------------------------------------------------
+BACKBONE_PEERS = [
+    ("eu-fra-01", "95.216.144.28:443",   "h3 ", 11.4, "▂▄▆█"),
+    ("cf-edge  ", "2606:4700::1111:443", "doq", 14.2, "▂▄▆█"),
+    ("eu-zur-02", "116.203.84.19:51820", "wg ", 18.7, "▂▄▆█"),
+    ("eu-rbx-04", "51.89.162.41:6443",   "k8s", 21.3, "▂▄▆█"),
+    ("ap-tyo-01", "140.82.121.4:443",    "tls", 34.6, "▂▄▆░"),
+]
+
+
+def _draw_subcard(cv, y0, x0, h, w, title, right_tag=""):
+    if h < 4 or w < 14:
+        return
+    b = C["hud_b"]
+    cv.put(y0, x0, "╭" + "─" * (w - 2) + "╮", b)
+    t = f" {title} "
+    cv.put(y0, x0 + 2, clip(t, w - 4), C["cyan_b"])
+    if right_tag and w > width(t) + width(right_tag) + 6:
+        cv.put(y0, x0 + w - width(right_tag) - 3, f" {right_tag} ", C["green"])
+    for r in range(1, h - 1):
+        cv.put(y0 + r, x0, "│", b)
+        cv.put(y0 + r, x0 + w - 1, "│", b)
+    cv.put(y0 + h - 1, x0, "╰" + "─" * (w - 2) + "╯", b)
+
+
+def render_gradient_bar(cv, y, x, pct, bar_w, stops):
+    pct = max(0.0, min(100.0, pct))
+    filled = round((pct / 100.0) * bar_w)
+    for i in range(bar_w):
+        if i < filled:
+            s_idx = min(len(stops) - 1, int((i / max(1, bar_w)) * len(stops)))
+            cv.put(y, x + i, "▰", C[stops[s_idx]])
+        else:
+            cv.put(y, x + i, "▱", C["muted"])
+
+
+def render_top_panel(cv, top_h, w, specs, live, tick, wave_cpu, wave_net, icon_mode, net_rx=128.4, net_tx=36.2):
+    if top_h < 12 or w < 60:
+        return
+
+    # Outer tactical HUD frame
+    b = C["green_dim"]
+    cv.put(0, 0, "╭" + "─" * (w - 2) + "╮", b)
+    node_tag = specs["host"].upper()
+    title = f" ◢◤ NODE://{node_tag} ◥◣ "
+    cv.put(0, 2, clip(title, w - 6), C["cyan_b"])
+
+    # Center security posture pills
+    pills = " [ TLS1.3-PQC ] [ RPKI:VALID ] [ PAC:ON ] " if not IS_WIN else " [ TLS1.3-PQC ] [ RPKI:VALID ] [ HVCI:ON ] "
+    utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    if w > width(title) + len(pills) + len(utc) + 14:
+        px = (w - len(pills)) // 2
+        cv.put(0, px, pills, C["green"])
+    if w > width(title) + len(utc) + 10:
+        cv.put(0, w - len(utc) - 4, f" {utc} ", C["silver"])
+
+    for r in range(1, top_h - 1):
+        cv.put(r, 0, "│", b)
+        cv.put(r, w - 1, "│", b)
+    cv.put(top_h - 1, 0, "╰" + "─" * (w - 2) + "╯", b)
+
+    card_y = 1
+    card_h = top_h - 2
+    show_logo = w >= 98 and top_h >= 21
+    show_col3 = w >= 156 and top_h >= 19
+
+    # Compute 3-card horizontal spans
+    c1_x, c1_w = 2, (36 if show_logo else 0)
+    c2_x = (c1_x + c1_w + 1) if show_logo else 2
+    if show_col3:
+        c3_w = max(46, min(68, int((w - c2_x - 3) * 0.44)))
+        c3_x = w - 2 - c3_w
+        c2_w = c3_x - c2_x - 1
+    else:
+        c3_x, c3_w = w - 2, 0
+        c2_w = w - 2 - c2_x
+
+    # Card 01: Holographic OS Core Emblem
+    if show_logo:
+        os_tag = "WIN11·X64" if icon_mode == "win" else "APPLE·ARM64"
+        _draw_subcard(cv, card_y, c1_x, card_h, c1_w, "01·CORE", os_tag)
+        if icon_mode == "win":
+            render_win_logo(cv, card_y + 1, c1_x + 3, tick, specs["badge"])
+        else:
+            render_apple_logo(cv, card_y + 1, c1_x + 3, tick, specs["badge"])
+
+    # Card 02: Hardware Telemetry & Live Multi-Core Bars
+    _draw_subcard(cv, card_y, c2_x, card_h, c2_w, "02·TELEMETRY", "ONLINE")
+    ix = c2_x + 2
+    iw = max(20, c2_w - 4)
+    y = card_y + 1
+
+    hid = clip(f"{specs['user']}@{specs['host']}", iw - 4)
+    cv.put(y, ix, hid, C["cyan_b"])
+    cv.put(y, ix + width(hid) + 2, clip(f"·  {specs['os']}", iw - width(hid) - 2), C["white_b"])
+    y += 1
+    cv.put(y, ix, "─" * min(iw, 66), C["muted"])
+    y += 1
+
+    fields = [
+        ("CPU",     specs["soc_line"]),
+        ("GPU",     specs["gpu"]),
+        ("Kernel",  specs["kernel"]),
+        ("Display", specs["display"]),
+        ("Uptime",  live["uptime"] + ("  ·  " + live["power"] if live["power"] else "")),
+        ("Uplink",  "2a01:4f8:c17:b402::1/64  (AS3356 → AS1299)"),
+    ]
+    for label, val in fields:
+        if y >= card_y + card_h - 6:
+            break
+        cv.put(y, ix, "▸", C["cyan"])
+        cv.put(y, ix + 2, f"{label:<8}", C["sky_b"])
+        cv.put(y, ix + 10, clip(val, iw - 10), C["white"])
+        y += 1
+
+    y += 1
+    bar_w = min(22, max(10, iw - 36))
+    cpu_p = live["cpu_pct"]
+    mem_used = live["mem_used_gb"]
+    mem_tot = specs["mem_gb"]
+    mem_p = 100 * mem_used / mem_tot if mem_used is not None and mem_tot else None
+    d_used = specs["disk_used_gb"]
+    d_tot = specs["disk_total_gb"]
+    d_p = (d_used / max(0.1, d_tot)) * 100.0
+
+    bar_rows = [
+        ("CPU",  cpu_p, f"{cpu_p:5.1f}%  {live['load_str']}" if cpu_p is not None else "n/a", ["g4", "g2", "g1", "amber_b"]),
+        ("MEM",  mem_p, f"{mem_used:4.1f} / {mem_tot:.1f} GiB ({mem_p:4.1f}%)" if mem_p is not None else "n/a", ["g1", "g5", "g7", "g10"]),
+        ("DISK", d_p,   f"{d_used:4.0f} / {d_tot:.0f} GiB {specs['disk_fs']} ({d_p:4.1f}%)", ["g4", "g3", "g2", "g6"]),
+    ]
+    for label, pct, desc, stops in bar_rows:
+        if y >= card_y + card_h - 2:
+            break
+        cv.put(y, ix, f"{label:<5}", C["cyan_b"])
+        render_gradient_bar(cv, y, ix + 5, pct or 0, bar_w, stops)
+        cv.put(y, ix + 7 + bar_w, clip(desc, iw - bar_w - 7), C["silver"])
+        y += 1
+
+    # Live per-core equalizer sparkline + pulse indicator
+    if y + 1 < card_y + card_h - 1:
+        y += 1
+        sparks = "▁▂▃▄▅▆▇█"
+        nc = min(16, max(6, specs["ncpu"]))
+        base_f = (cpu_p / 100.0) if cpu_p is not None else 0.28
+        cv.put(y, ix, "CORES ", C["sky_b"])
+        sx = ix + 6
+        for ci in range(nc):
+            osc = 0.5 + 0.5 * math.sin(tick * 0.18 + ci * 0.85)
+            lvl = max(0.08, min(0.99, base_f * 0.75 + osc * 0.45))
+            ch = sparks[min(len(sparks) - 1, int(lvl * len(sparks)))]
+            st = C["amber_b"] if lvl > 0.78 else (C["cyan_b"] if lvl > 0.48 else C["green_b"])
+            cv.put(y, sx + ci * 2, ch, st)
+        pulse = "●" if (tick // 8) % 2 == 0 else "◉"
+        rx = sx + nc * 2 + 2
+        if rx + 12 < ix + iw:
+            cv.put(y, rx, clip(f"{pulse} ENCLAVE OK · SYNC NOMINAL", ix + iw - rx), C["green"])
+
+    # Card 03: Dual-Curve Oscilloscope + Active Uplink Peers Matrix
+    if show_col3:
+        rate_tag = f"RX {net_rx:5.1f} · TX {net_tx:4.1f} Mb/s"
+        _draw_subcard(cv, card_y, c3_x, card_h, c3_w, "03·SIGNAL FX", rate_tag)
+        gx = c3_x + 2
+        gw = max(20, c3_w - 4)
+
+        # Compact legend row
+        cv.put(card_y + 1, gx, "■", C["green_b"])
+        cv.put(card_y + 1, gx + 1, " CPU   ", C["silver"])
+        cv.put(card_y + 1, gx + 8, "■", C["cyan_b"])
+        cv.put(card_y + 1, gx + 9, " NET THROUGHPUT", C["silver"])
+
+        graph_h = min(6, max(4, card_h - 10))
+        # Left percentage scale
+        cv.put(card_y + 2, gx, "100", C["muted"])
+        cv.put(card_y + 2 + graph_h // 2, gx, " 50", C["muted"])
+        cv.put(card_y + 1 + graph_h, gx, "  0", C["muted"])
+        render_braille_graph(cv, card_y + 2, gx + 4, graph_h, max(10, gw - 4), wave_cpu, wave_net)
+
+        peer_top = card_y + 2 + graph_h
+        if peer_top + 3 < card_y + card_h - 1:
+            cv.put(peer_top, gx, "─" * gw, C["muted"])
+            real_peers = [] if live["private"] else (live["pub_peers"] or [])
+            rows_avail = max(1, (card_y + card_h - 1) - (peer_top + 2))
+            if real_peers:
+                cv.put(peer_top + 1, gx, f"ACTIVE UPLINK PEERS ({len(real_peers)})", C["sky_b"])
+                for i, peer in enumerate(real_peers[:rows_avail]):
+                    row = f"● {peer:<26} TCP  ESTABLISHED"
+                    cv.put(peer_top + 2 + i, gx, clip(row, gw), C["green"] if i == 0 else C["silver"])
+            else:
+                # Private mode or idle: show backbone transit telemetry (zero local IP leakage, zero empty void)
+                cv.put(peer_top + 1, gx, f"DEMO TRANSIT PEERS ({len(BACKBONE_PEERS)})", C["sky_b"])
+                for i, (name, ep, proto, base_rtt, sig) in enumerate(BACKBONE_PEERS[:rows_avail]):
+                    rtt = base_rtt + 0.4 * math.sin(tick * 0.09 + i * 1.3)
+                    row = f"● {name} {ep:<20} {proto} {rtt:4.1f}ms {sig}"
+                    cv.put(peer_top + 2 + i, gx, clip(row, gw), C["green"] if i == 0 else C["silver"])
+
+
+# ---------------------------------------------------------------------------
+# Main Application Loop
+# ---------------------------------------------------------------------------
+def main():
+    parser = argparse.ArgumentParser(description="Jiahao Terminal: local metrics and simulated commands. Type to reveal, Enter to play. "
+                                     "Ctrl+C or Esc twice to exit.")
+    parser.add_argument("--version", action="version", version="Jiahao Terminal 1.0.0")
+    parser.add_argument("icon", choices=("win", "mac"), nargs="?")
+    icons = parser.add_mutually_exclusive_group()
+    icons.add_argument("--win", dest="logo", action="store_const", const="win", help="Windows logo")
+    icons.add_argument("--mac", dest="logo", action="store_const", const="mac", help="Apple logo")
+    privacy = parser.add_mutually_exclusive_group()
+    privacy.add_argument("--private", action="store_true", default=True, help="mask local identity (default)")
+    privacy.add_argument("--real", dest="private", action="store_false", help="show local username, hostname, and sockets")
+    args = parser.parse_args()
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        parser.error("requires an interactive terminal")
+    if not IS_WIN and sys.platform != "darwin":
+        parser.error("requires macOS or Windows")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    icon_mode = args.logo or args.icon or ("win" if IS_WIN else "mac")
+    specs = get_static_specs(args.private, full=False)
+    poller = TelemetryPoller(specs, args.private)
+
+    # Pre-seed smooth oscilloscope buffers so waveform looks alive from frame 1
+    wave_cpu = deque([0.24 + 0.08 * math.sin(i * 0.22) + 0.04 * math.cos(i * 0.51) for i in range(180)], maxlen=256)
+    wave_net = deque([0.46 + 0.16 * math.sin(i * 0.16) + 0.09 * math.cos(i * 0.37) for i in range(180)], maxlen=256)
+    net_spike = 0.0
+    net_rx, net_tx = 142.6, 38.4
+    last_wave_tick = -1
+    last_sample = 0
+    previous = frame_key = None
+    cmd_lib = build_command_library()
+    deck = []
+
+    def next_command():
+        if not deck:
+            deck.extend(cmd_lib)
+            random.shuffle(deck)
+        return deck.pop()
+
+    cur_cmd, cur_outputs = next_command()
+    typed_len = 0
+
+    history = deque(maxlen=300)
+    tty_name = "conhost/vt100" if IS_WIN else "ttys001"
+    history.append(("cyan", f"Last login: {datetime.datetime.now().strftime('%a %b %d %H:%M:%S')} on {tty_name} (2a01:4f8:c17::1)"))
+    history.append(("green_dim", "[ok] telemetry uplink online · AS3356 -> AS1299 · tls1.3-pqc verified"))
+
+    pending_out = deque()
+    next_stream_t = 0.0
+    next_idle_t = time.monotonic() + 3.2
+    idle_idx = 0
+    last_esc_t = -1.0
+    start = time.monotonic()
+    prompt_prefix = clip(specs["prompt"], 96)
+
+    running = True
+
+    def handle_signal(*_):
+        nonlocal running
+        running = False
+    signals = [signal.SIGINT, signal.SIGTERM]
+    if not IS_WIN:
+        signals += [signal.SIGHUP, signal.SIGQUIT]
+    saved = {sig: signal.signal(sig, handle_signal) for sig in signals}
+
+    try:
+        with TerminalSession() as term:
+            while running:
+                now = time.monotonic()
+                tick = int((now - start) * 20)
+                live = poller.snapshot()
+                specs = live["specs"]
+                if live["sample"] != last_sample:
+                    last_sample = live["sample"]
+
+                # Smooth continuous waveform sampling every ~200ms (4 ticks)
+                if tick // 4 != last_wave_tick:
+                    last_wave_tick = tick // 4
+                    cpu_base = (live["cpu_pct"] / 100.0) if live["cpu_pct"] is not None else 0.28
+                    c_pt = max(0.08, min(0.95, cpu_base * 0.78 + 0.09 * math.sin(tick * 0.11) + 0.04 * math.cos(tick * 0.27) + random.uniform(-0.02, 0.02)))
+                    n_pt = max(0.12, min(0.96, 0.42 + 0.16 * math.sin(tick * 0.08) + 0.09 * math.cos(tick * 0.19) + net_spike + random.uniform(-0.025, 0.025)))
+                    wave_cpu.append(c_pt)
+                    wave_net.append(n_pt)
+                    net_rx = max(24.0, min(940.0, 95.0 + n_pt * 185.0 + net_spike * 240.0))
+                    net_tx = max(8.0, min(420.0, 22.0 + c_pt * 65.0 + net_spike * 90.0))
+                    net_spike *= 0.74
+
+                # Process keyboard events
+                for ev in term.poll_keys():
+                    kind = ev[0]
+                    if kind == "CTRL_C":
+                        running = False
+                        break
+                    elif kind == "ESC":
+                        if now - last_esc_t < 0.45:
+                            running = False
+                            break
+                        last_esc_t = now
+                    elif pending_out:
+                        continue
+                    elif kind == "BS":
+                        if typed_len > 0:
+                            typed_len -= 1
+                    elif kind == "ENTER":
+                        history.append(("white_b", f"{prompt_prefix}{cur_cmd}"))
+                        pending_out.extend(cur_outputs)
+                        pending_out.append(("green", ""))
+                        next_stream_t = now + 0.08
+                        net_spike = 0.36  # Visible pulse on oscilloscope when command runs!
+
+                        cur_cmd, cur_outputs = next_command()
+                        typed_len = 0
+                        next_idle_t = now + random.uniform(4.8, 6.8)
+                    elif kind == "CHAR":
+                        if typed_len < len(cur_cmd):
+                            step = 2 if (len(cur_cmd) - typed_len > 16 and random.random() < 0.55) else 1
+                            typed_len = min(len(cur_cmd), typed_len + step)
+                        next_idle_t = now + random.uniform(4.2, 6.2)
+
+                if not running:
+                    break
+
+                # Stream command outputs calmly
+                if pending_out and now >= next_stream_t:
+                    history.append(pending_out.popleft())
+                    next_stream_t = now + random.uniform(0.14, 0.28)
+
+                # Slow calm background telemetry when idle
+                if not pending_out and typed_len == 0 and now >= next_idle_t:
+                    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S")
+                    msg = IDLE_EVENTS[idle_idx % len(IDLE_EVENTS)]
+                    idle_idx += 1
+                    history.append(("muted", f"  {ts}Z  {msg}"))
+                    next_idle_t = now + random.uniform(3.0, 4.6)
+
+                try:
+                    sz = os.get_terminal_size()
+                except OSError:
+                    sz = shutil.get_terminal_size((140, 40))
+                w, h = max(1, sz.columns), max(1, sz.lines)
+                top_h = 0 if h < 17 or w < 60 else (21 if h >= 33 else max(13, int(h * 0.45)))
+
+                sweep = tick % 92
+                moving = pending_out or (w >= 98 and top_h >= 21 and 18 <= sweep <= 66)
+                key = (w, h, last_sample, last_wave_tick, live["error"], tick if moving else None,
+                       tick // 7, tick // 8, typed_len, history[-1], int(time.time()))
+                if key == frame_key:
+                    time.sleep(0.025)
+                    continue
+                frame_key = key
+
+                cv = Canvas(h, w)
+                if top_h >= 12:
+                    render_top_panel(cv, top_h, w, specs, live, tick, wave_cpu, wave_net, icon_mode, net_rx, net_tx)
+
+                # Simulated session
+                bot_top = top_h
+                bot_h = h - bot_top
+                if bot_h < 5 or w < 20:
+                    cv.put(0, 0, "Resize terminal", C["cyan_b"])
+                else:
+                    div = f" ❯ SESSION // {specs['user']}@{specs['host']} " if w >= 36 else " ❯ SHELL "
+                    cv.put(bot_top, 1, div, C["cyan_b"])
+                    hint = (
+                        " pwsh 7.4 · win32-x64 · ssh-agent · eu-fra-01 " if IS_WIN
+                        else " zsh 5.9 · arm64-apple-darwin · ssh-agent · eu-fra-01 "
+                    )
+                    if w > width(div) + len(hint) + 4:
+                        cv.put(bot_top, w - len(hint) - 1, hint, C["muted"])
+
+                    hist_top = bot_top + 1
+                    prompt_y = h - 1
+                    hist_h = max(1, prompt_y - hist_top)
+
+                    for idx, (cname, txt) in enumerate(list(history)[-hist_h:]):
+                        cv.put(hist_top + idx, 2, txt, C.get(cname, C["green"]))
+
+                    if pending_out:
+                        spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[tick % 10]
+                        cv.put(prompt_y, 2, f"{spinner} executing...", C["cyan_b"])
+                    else:
+                        typed_text = cur_cmd[:typed_len]
+                        cursor = "█" if (tick // 7) % 2 == 0 else " "
+                        prefix = prompt_prefix
+                        if width(prefix) + width(typed_text) > w - 4:
+                            prefix = "… "
+                            typed_text = typed_text[-(w - 6):]
+                            while width(typed_text) > w - 6:
+                                typed_text = typed_text[1:]
+                        cv.put(prompt_y, 2, prefix, C["green_b"])
+                        px = 2 + width(prefix)
+                        cv.put(prompt_y, px, typed_text, C["white_b"])
+                        cv.put(prompt_y, px + width(typed_text), cursor, C["cyan_b"])
+
+                delta = cv.render_ansi(previous)
+                if delta:
+                    sys.stdout.write(delta)
+                    sys.stdout.flush()
+                previous = cv
+                time.sleep(0.025)
+    finally:
+        poller.stop()
+        for sig, handler in saved.items():
+            signal.signal(sig, handler)
+
+
+if __name__ == "__main__":
+    main()
